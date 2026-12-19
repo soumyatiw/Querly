@@ -1,6 +1,8 @@
 # backend/main.py
 import os
-from pathlib import Path
+import logging
+from contextlib import asynccontextmanager, suppress
+from pymongo.errors import ConfigurationError, ConnectionFailure, PyMongoError
 import json
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, UploadFile, File
@@ -24,11 +26,56 @@ from rag import ingest_pdf
 
 load_dotenv()
 
-app = FastAPI()
+async def initialize_database(app):
+    delay = 5
+    while True:
+        try:
+            await init_db()
+        except (ConfigurationError, ConnectionFailure) as exc:
+            logging.warning(
+                "MongoDB unavailable (%s). Check Atlas cluster status, DNS and MONGODB_URI. Retrying in %ds.",
+                type(exc).__name__, delay,
+            )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+        except PyMongoError as exc:
+            logging.error("MongoDB initialization failed (%s, code %s). Check database permissions and indexes.", type(exc).__name__, getattr(exc, "code", None))
+            return
+        else:
+            app.state.db_ready = True
+            return
 
-@app.on_event("startup")
-async def startup_event():
-    await init_db()
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.db_ready = False
+    task = asyncio.create_task(initialize_database(app))
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok" if app.state.db_ready else "degraded",
+            "database_initialized": app.state.db_ready}
+
+
+@app.middleware("http")
+async def require_database(request: Request, call_next):
+    if request.url.path != "/health" and not app.state.db_ready:
+        return JSONResponse(
+            {"detail": "Database unavailable. Please try again shortly."},
+            status_code=503, headers={"Retry-After": "10"},
+        )
+    return await call_next(request)
+
 
 # ── CORS ─────────────────────────────────────────────────────────────────────
 # Allow only the configured frontend origin (never a wildcard in production).
