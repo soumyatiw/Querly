@@ -12,7 +12,6 @@ import fitz  # PyMuPDF
 import asyncio
 import numpy as np
 from typing import List
-from sentence_transformers import SentenceTransformer
 
 from db import db  # reuse the shared motor client
 
@@ -22,6 +21,7 @@ _model = None
 def get_model():
     global _model
     if _model is None:
+        from sentence_transformers import SentenceTransformer
         print("[RAG] Initializing SentenceTransformer model for the first time...")
         _model = SentenceTransformer("all-MiniLM-L6-v2")
     return _model
@@ -103,9 +103,6 @@ async def search_knowledge_base(uid: str, query: str, top_k: int = 3) -> List[st
 
     Falls back to Python-side ranking (works with any MongoDB tier).
     """
-    query_emb = await asyncio.to_thread(_embed, [query])
-    query_vec = query_emb[0]
-
     # Fetch all chunks for this user
     cursor = knowledge_collection.find(
         {"uid": uid},
@@ -116,6 +113,7 @@ async def search_knowledge_base(uid: str, query: str, top_k: int = 3) -> List[st
     if not docs:
         return []
 
+    query_vec = (await asyncio.to_thread(_embed, [query]))[0]
     # Rank by cosine similarity
     scored = [
         (doc["chunk_text"], _cosine_sim(query_vec, doc["embedding"]))

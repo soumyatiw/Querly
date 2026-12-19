@@ -1,7 +1,7 @@
 import os
 import motor.motor_asyncio
 import uuid
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -70,10 +70,15 @@ def encrypt_token(token: str) -> str:
 def decrypt_token(encrypted_token: str) -> str:
     if not encrypted_token:
         return None
-    return fernet.decrypt(encrypted_token.encode()).decode()
+    try:
+        return fernet.decrypt(encrypted_token.encode()).decode()
+    except InvalidToken:
+        # Old credentials may be unreadable after a deployment key change.
+        return None
 
 async def save_user_tokens(uid: str, email: str, access_token: str, refresh_token: str, token_expiry: str):
     update_fields = {
+        "email": email,
         "google_access_token": encrypt_token(access_token),
         "updated_at": datetime.utcnow()
     }
@@ -89,7 +94,6 @@ async def save_user_tokens(uid: str, email: str, access_token: str, refresh_toke
     else:
         doc = {
             "uid": uid,
-            "email": email,
             "created_at": datetime.utcnow(),
             "settings": {
                 "tone": "Professional",

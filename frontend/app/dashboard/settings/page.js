@@ -22,7 +22,7 @@ import {
   MdArrowBack,
 } from "react-icons/md";
 
-const BACKEND = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+const BACKEND = (process.env.NEXT_PUBLIC_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
 const TONES = [
   { value: "Professional",  label: "Professional",  Icon: MdOutlineWork,                    desc: "Polished & formal"    },

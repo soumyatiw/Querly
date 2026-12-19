@@ -113,7 +113,7 @@ def _clean_json(text: str) -> str:
     return text.strip()
 
 
-def categorize_email(subject: str, body: str, sender: str) -> dict:
+def categorize_email(subject: str, body: str, sender: str) -> dict | None:
     body_preview = body[:1500] if len(body) > 1500 else body
 
     prompt = (
@@ -155,30 +155,12 @@ def categorize_email(subject: str, body: str, sender: str) -> dict:
         if result.get("priority") not in valid_pris:
             result["priority"] = "medium"
         if not isinstance(result.get("should_reply"), bool):
-            cat = result.get("category", "other")
-            result["should_reply"] = cat not in ("newsletter", "spam")
+            return None
         if not result.get("summary"):
             result["summary"] = f"Email from {sender} about: {subject}"
 
         return result
 
-    except json.JSONDecodeError as je:
-        print(f"Categorization JSON parse error: {je}")
-        print(f"Raw Gemini response: {repr(raw_text[:300])}")
-        traceback.print_exc()
-        # Fallback — assume reply is needed so it isn't silently dropped
-        return {
-            "category": "client_inquiry",
-            "priority": "medium",
-            "summary": f"Email from {sender} regarding: {subject}",
-            "should_reply": True,
-        }
     except Exception as e:
-        print(f"categorize_email error: {e}")
-        traceback.print_exc()
-        return {
-            "category": "client_inquiry",
-            "priority": "medium",
-            "summary": f"Email from {sender} regarding: {subject}",
-            "should_reply": True,
-        }
+        print("Email classification failed:", type(e).__name__)
+        return None

@@ -50,7 +50,8 @@ if not firebase_admin._apps:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 GOOGLE_CREDENTIALS_PATH = os.path.join(BASE_DIR, "credentials.json")
 
-def get_google_flow(redirect_uri):
+def get_google_flow():
+    redirect_uri = os.getenv("GOOGLE_OAUTH_REDIRECT_URI") or os.getenv("GOOGLE_REDIRECT_URI")
     scopes = ['https://www.googleapis.com/auth/gmail.modify', 'https://www.googleapis.com/auth/gmail.send']
     env_creds = os.getenv("GOOGLE_CREDENTIALS_JSON")
     if env_creds:
@@ -58,23 +59,12 @@ def get_google_flow(redirect_uri):
     return Flow.from_client_secrets_file(GOOGLE_CREDENTIALS_PATH, scopes=scopes, redirect_uri=redirect_uri)
 
 @app.get("/auth/google/start")
-async def start_google_oauth(idToken: str):
-    """
-    Frontend provides Firebase idToken as query param or header, backend verifies it to get UID
-    Returns the Google consent URL (redirect the user to it)
-    """
-    if not idToken:
-        raise HTTPException(status_code=400, detail="Missing idToken")
-
-    # Verify Firebase ID token
-    try:
-        decoded = firebase_auth.verify_id_token(idToken)
-        uid = decoded["uid"]
-    except Exception as e:
-        raise HTTPException(status_code=401, detail=f"Invalid ID token: {e}")
+async def start_google_oauth(request: Request):
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, request.headers.get("Authorization"))
+    uid = decoded["uid"]
 
     # Create the Flow with offline access (to get refresh token)
-    flow = get_google_flow(os.getenv("GOOGLE_OAUTH_REDIRECT_URI"))
+    flow = get_google_flow()
 
     # Generate authorization URL with 'access_type' = 'offline' to get refresh_token
     auth_url, state = flow.authorization_url(
@@ -108,7 +98,7 @@ async def google_oauth_callback(request: Request):
 
     uid = stored["uid"]
 
-    flow = get_google_flow(os.getenv("GOOGLE_OAUTH_REDIRECT_URI"))
+    flow = get_google_flow()
 
     # fetch token
     flow.fetch_token(code=code)
@@ -138,7 +128,7 @@ async def google_oauth_callback(request: Request):
     )
 
     # Redirect back to frontend dashboard page
-    frontend_url = os.getenv("FRONTEND_AFTER_OAUTH", "http://localhost:3000/dashboard")
+    frontend_url = os.getenv("FRONTEND_AFTER_OAUTH", f"{FRONTEND_URL}/dashboard")
     return RedirectResponse(frontend_url)
 
 def verify_firebase_token_from_auth_header(authorization_header: str):
@@ -161,7 +151,7 @@ async def upload_knowledge_base(request: Request, file: UploadFile = File(...)):
     Requires Authorization: Bearer <firebase idToken>
     """
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
 
     if not file.filename.lower().endswith(".pdf"):
@@ -187,16 +177,14 @@ async def gmail_status(request: Request):
     Returns whether user has token saved
     """
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
-    print(f"gmail_status uid: {uid}")
     tokens = await get_user_tokens(uid)
-    print(tokens)
     
-    if tokens and tokens.get("google_access_token"):
+    if tokens and (tokens.get("google_access_token") or tokens.get("google_refresh_token")):
         # We can also verify if the token actually works, but for simple status checking:
-        creds = await authenticate_gmail(uid)
+        creds = await authenticate_gmail(uid, tokens)
         if creds:
             connected_email = tokens.get("email")
             if not connected_email:
@@ -220,7 +208,7 @@ async def gmail_trigger(request: Request, background_tasks: BackgroundTasks, bod
     Optional JSON body: {"days": 7}
     """
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
 
     creds = await authenticate_gmail(uid)
@@ -248,7 +236,7 @@ async def get_job(job_id: str, request: Request):
     GET /gmail/job/{job_id} to check job status
     """
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
     job = await get_job_status(job_id)
@@ -271,7 +259,7 @@ class SettingsBody(BaseModel):
 @app.put("/settings")
 async def update_settings(body: SettingsBody, request: Request):
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
     await save_user_settings(uid, body.tone, body.business_context, body.persona_notes)
@@ -280,7 +268,7 @@ async def update_settings(body: SettingsBody, request: Request):
 @app.get("/settings")
 async def get_settings(request: Request):
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
     settings = await get_user_settings(uid)
@@ -298,7 +286,7 @@ async def list_drafts(request: Request, days: int = None):
     Optional ?days=7 to filter to the last N days.
     """
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
 
     # PROBLEM 2 FIX: get only ai_draft + pending_review items
@@ -322,7 +310,7 @@ async def list_drafts(request: Request, days: int = None):
 @app.get("/emails/summary")
 async def get_emails_summary(request: Request):
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
     summary = await get_category_summary(uid, days=7)
@@ -331,7 +319,7 @@ async def get_emails_summary(request: Request):
 @app.get("/drafts/{draft_id}")
 async def get_draft_details(draft_id: str, request: Request):
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
     draft = await get_draft(draft_id)
@@ -348,7 +336,7 @@ async def get_draft_details(draft_id: str, request: Request):
 @app.post("/drafts/{draft_id}/approve")
 async def approve_draft(draft_id: str, request: Request):
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
     draft = await get_draft(draft_id)
@@ -373,7 +361,7 @@ async def approve_draft(draft_id: str, request: Request):
 @app.post("/drafts/{draft_id}/reject")
 async def reject_draft(draft_id: str, request: Request):
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
     draft = await get_draft(draft_id)
@@ -398,7 +386,7 @@ async def reject_draft(draft_id: str, request: Request):
 @app.put("/drafts/{draft_id}")
 async def update_draft(draft_id: str, body: DraftUpdateBody, request: Request):
     auth_header = request.headers.get("Authorization")
-    decoded = verify_firebase_token_from_auth_header(auth_header)
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
     uid = decoded["uid"]
     
     draft = await get_draft(draft_id)

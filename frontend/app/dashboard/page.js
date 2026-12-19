@@ -31,7 +31,7 @@ import {
   MdWifiOff,
 } from "react-icons/md";
 
-const BACKEND = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+const BACKEND = (process.env.NEXT_PUBLIC_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
 async function apiFetch(path, options = {}) {
   const user = auth.currentUser;
@@ -200,8 +200,12 @@ export default function DashboardPage() {
     try {
       const res  = await apiFetch("/gmail/status");
       const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not check Gmail connection");
       setGmailConnected(data.connected);
-    } catch { setGmailConnected(false); }
+    } catch (e) {
+      setGmailConnected(false);
+      setJobMessage(`error:${e.message}`);
+    }
   }, []);
 
   const fetchSummary = useCallback(async () => {
@@ -221,6 +225,7 @@ export default function DashboardPage() {
       const qs   = days ? `?days=${days}` : "";
       const res  = await apiFetch(`/drafts${qs}`);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not load drafts");
       const filtered = (data.drafts ?? []).filter(
         (d) => d.type === "ai_draft" && d.status === "pending_review"
       );
@@ -233,25 +238,29 @@ export default function DashboardPage() {
     if (!user) return;
     fetchGmailStatus();
     fetchSummary();
-    fetchDrafts(timeDays);
-  }, [user, fetchGmailStatus, fetchSummary, fetchDrafts, timeDays]);
+  }, [user, fetchGmailStatus, fetchSummary]);
+
+  useEffect(() => {
+    if (user) fetchDrafts(timeDays);
+  }, [user, fetchDrafts, timeDays]);
 
   // when time window changes, refresh drafts immediately
   const handleTimeChange = (days) => {
     setTimeDays(days);
-    fetchDrafts(days);
   };
 
   // ── connect gmail ───────────────────────────────────────────────────────────
   const handleConnectGmail = async () => {
     setConnectingGmail(true);
     try {
-      const token = await getIdToken(user, false);
-      const res   = await fetch(`${BACKEND}/auth/google/start?idToken=${token}`);
+      const res = await apiFetch("/auth/google/start");
       const data  = await res.json();
       if (data.url) window.location.href = data.url;
-      else setConnectingGmail(false);
-    } catch { setConnectingGmail(false); }
+      else throw new Error(data.detail || "Could not connect Gmail");
+    } catch (e) {
+      setJobMessage(`error:${e.message}`);
+      setConnectingGmail(false);
+    }
   };
 
   // ── process emails ──────────────────────────────────────────────────────────
@@ -260,6 +269,7 @@ export default function DashboardPage() {
       try {
         const res  = await apiFetch(`/gmail/job/${jobId}`);
         const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Could not check job status");
         setJobStatus(data);
         if (data.status === "done" || data.status === "error") {
           clearInterval(pollRef.current);
@@ -271,7 +281,7 @@ export default function DashboardPage() {
           fetchSummary();
           fetchDrafts(timeDays);
         }
-      } catch { clearInterval(pollRef.current); setProcessing(false); }
+      } catch (e) { clearInterval(pollRef.current); setProcessing(false); setJobMessage(`error:${e.message}`); }
     }, 3000);
   };
 
@@ -286,11 +296,11 @@ export default function DashboardPage() {
         body: JSON.stringify({ days: timeDays ?? 1 }),
       });
       const data = await res.json();
-      if (data.job_id) {
-        const label = timeDays === 1 ? "24 hours" : timeDays ? `${timeDays} days` : "all time";
-        setJobMessage(`pending:Processing emails from ${label}…`);
-        startPolling(data.job_id);
-      }
+      if (res.status === 404) setGmailConnected(false);
+      if (!data.job_id) throw new Error(data.detail || "Could not start processing");
+      const label = timeDays === 1 ? "24 hours" : timeDays ? `${timeDays} days` : "all time";
+      setJobMessage(`pending:Processing emails from ${label}…`);
+      startPolling(data.job_id);
     } catch (e) {
       setJobMessage(`error:${e.message}`);
       setProcessing(false);

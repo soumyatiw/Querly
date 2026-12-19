@@ -1,4 +1,7 @@
 import os
+from datetime import datetime, timezone
+import re
+from email.utils import parseaddr
 import base64
 import json
 import asyncio
@@ -37,9 +40,10 @@ def _run(coro, loop: asyncio.AbstractEventLoop):
 
 # ── Auth ───────────────────────────────────────────────────────────────────────
 
-async def authenticate_gmail(uid: str):
+async def authenticate_gmail(uid: str, user_tokens=None):
     """Loads Credentials from MongoDB using the user's uid (async — called from async context)."""
-    user_tokens = await get_user_tokens(uid)
+    if user_tokens is None:
+        user_tokens = await get_user_tokens(uid)
     if not user_tokens:
         print(f"⚠️ No tokens found for uid {uid}")
         return None
@@ -47,7 +51,7 @@ async def authenticate_gmail(uid: str):
     access_token  = user_tokens.get("google_access_token")
     refresh_token = user_tokens.get("google_refresh_token")
 
-    if not access_token:
+    if not access_token and not refresh_token:
         print(f"⚠️ Access token missing for uid {uid}")
         return None
 
@@ -69,7 +73,20 @@ async def authenticate_gmail(uid: str):
         print("⚠️ Failed to load google credentials:", e)
         return None
 
+    expiry = user_tokens.get("token_expiry")
+    if isinstance(expiry, str):
+        try:
+            expiry = datetime.fromisoformat(expiry)
+        except ValueError:
+            expiry = None
+    # Google subtracts a refresh margin, so datetime.min would underflow.
+    if not isinstance(expiry, datetime) or expiry.year < 1970:
+        expiry = datetime(1970, 1, 1)
+    if expiry.tzinfo:
+        expiry = expiry.astimezone(timezone.utc).replace(tzinfo=None)
+
     creds = Credentials(
+        expiry=expiry,
         token=access_token,
         refresh_token=refresh_token,
         token_uri=token_uri,
@@ -78,10 +95,10 @@ async def authenticate_gmail(uid: str):
         scopes=SCOPES
     )
 
-    if creds and creds.expired:
+    if not creds.valid:
         try:
             if creds.refresh_token:
-                creds.refresh(Request())
+                await asyncio.to_thread(creds.refresh, Request())
                 await save_user_tokens(
                     uid=uid,
                     email=user_tokens.get("email", ""),
@@ -93,7 +110,7 @@ async def authenticate_gmail(uid: str):
                 print("⚠️ No refresh token available, re-auth required.")
                 creds = None
         except Exception as e:
-            print(f"⚠️ Error refreshing token for {uid}: {e}")
+            print("Gmail refresh failed:", type(e).__name__)
             creds = None
 
     return creds
@@ -139,12 +156,24 @@ def get_email_body(payload):
 
 
 def is_automated_sender(sender_email):
-    keywords = [
-        'noreply', 'no-reply', 'do-not-reply', 'notifications', 'notification',
-        'noreply@', 'mailer-daemon', 'friendsuggestion', 'auto', 'automated',
-        'donotreply', 'notify', 'no_reply', 'no.reply'
-    ]
-    return any(keyword in sender_email.lower() for keyword in keywords)
+    name, address = parseaddr(sender_email)
+    local, sep, domain = address.rpartition("@")
+    if not sep or not local or not domain:
+        return True
+    pattern = r"(?:^|[^a-z0-9])(?:(?:do[._ -]*not|no)[._ -]*reply|mailer[._-]?daemon|notifications?|notify|friendsuggestion|auto(?:mated)?)(?:$|[^a-z0-9])"
+    return bool(re.search(pattern, local, re.I) or
+                re.search(r"\b(?:do[ -]*not|no)[ -]*reply\b", name, re.I))
+
+
+def should_skip_reply(headers, body):
+    return (
+        is_automated_sender(headers.get("from", ""))
+        or ("reply-to" in headers and is_automated_sender(headers["reply-to"]))
+        or headers.get("auto-submitted", "no").split(";")[0].strip().lower() != "no"
+        or headers.get("precedence", "").strip().lower() in {"bulk", "list", "junk"}
+        or "list-unsubscribe" in headers
+        or bool(re.search(r"\b(?:do not|don['’]t) (?:reply|respond) to this (?:e-?mail|message)\b|\b(?:no (?:reply|response) (?:is )?(?:needed|required)|this (?:inbox|mailbox) is not monitored)\b", body, re.I))
+    )
 
 
 # ── Gmail API actions ──────────────────────────────────────────────────────────
@@ -311,20 +340,17 @@ def read_unread_emails_with_creds(
             generation_errors += 1
             continue
 
-        headers    = msg_data['payload']['headers']
-        subject    = sender = email_date = ""
-        for header in headers:
-            if header['name'] == 'Subject': subject    = header['value']
-            if header['name'] == 'From':    sender     = header['value']
-            if header['name'] == 'Date':    email_date = header['value']
-
         payload = msg_data.get('payload', {})
+        headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
+        subject = headers.get("subject", "")
+        sender = headers.get("from", "")
+        email_date = headers.get("date", "")
         body    = get_email_body(payload) or "⚠️ Could not extract email content."
 
         print(f"\n📨 Processing: [{msg_id}] {subject} — from {sender}")
 
         # Skip automated senders — save a skipped record so we never revisit
-        if is_automated_sender(sender):
+        if should_skip_reply(headers, body):
             print("🚫 Automated/no-reply sender — skipping.")
             mark_email_as_read(service, msg_id)
             not_actionable += 1
@@ -338,9 +364,13 @@ def read_unread_emails_with_creds(
 
         # Categorize
         categorization = categorize_email(subject, body, sender)
+        if not categorization:
+            # Leave unread for retry when classification is unavailable.
+            generation_errors += 1
+            continue
         print(f"🏷️  Category: {categorization.get('category')} | should_reply: {categorization.get('should_reply')}")
 
-        if not categorization.get("should_reply", True):
+        if categorization.get("should_reply") is not True or categorization.get("category") in {"newsletter", "spam"}:
             print("📭 Not actionable — skipping reply.")
             mark_email_as_read(service, msg_id)
             not_actionable += 1
@@ -378,13 +408,6 @@ def read_unread_emails_with_creds(
             print(f"❌ AI generation failed for email {msg_id}: {gen_err}")
             traceback.print_exc()
             generation_errors += 1
-            _run(save_draft(
-                draft_id=None, uid=uid, original_email_id=msg_id,
-                original_subject=subject, original_sender=sender,
-                original_body_snippet=body, ai_reply_body="",
-                tone_used=tone, categorization=categorization, email_date=email_date,
-            ), loop)
-            mark_email_as_read(service, msg_id)
             continue
 
         # Create Gmail draft
