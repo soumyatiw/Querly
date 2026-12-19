@@ -1,129 +1,129 @@
-"""
-rag.py — Retrieval-Augmented Generation module for Querly.
-
-Pipeline:
-  1. Upload PDF  -> extract text (PyMuPDF)  -> chunk (~500 words)
-  2. Embed chunks (sentence-transformers all-MiniLM-L6-v2)
-  3. Store chunks + embeddings in MongoDB (knowledge_base collection)
-  4. At reply-time: embed the incoming email body, cosine-search top-3 chunks
-"""
-
-import fitz  # PyMuPDF
+"""User-scoped PDF indexing and retrieval, including legacy chunk records."""
 import asyncio
-import numpy as np
-from typing import List
+import heapq
+import os
+import re
+import uuid
+from collections import Counter
+from math import log, sqrt
 
-from db import db  # reuse the shared motor client
+import fitz
+from bson import ObjectId
+from db import knowledge_collection
 
-# ── model (loaded lazily on first use to prevent Render startup timeouts) ─────
+# Render can run without downloading a model or keeping PyTorch in memory.
+SEMANTIC = os.getenv("QUERLY_SEMANTIC_SEARCH", "0" if os.getenv("RENDER") else "1") == "1"
 _model = None
 
-def get_model():
+
+def _embed(texts):
     global _model
     if _model is None:
         from sentence_transformers import SentenceTransformer
-        print("[RAG] Initializing SentenceTransformer model for the first time...")
         _model = SentenceTransformer("all-MiniLM-L6-v2")
-    return _model
-
-knowledge_collection = db.knowledge_base
+    return _model.encode(texts, normalize_embeddings=True).tolist()
 
 
-# ── helpers ──────────────────────────────────────────────────────────────────
-
-def _extract_text_from_pdf(file_bytes: bytes) -> str:
-    """Return all text from a PDF given its raw bytes."""
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-    pages = [page.get_text() for page in doc]
-    return "\n".join(pages)
-
-
-def _chunk_text(text: str, chunk_words: int = 500) -> List[str]:
-    """Split text into chunks of ~chunk_words words with no overlap."""
-    words = text.split()
-    chunks = []
-    for i in range(0, len(words), chunk_words):
-        chunk = " ".join(words[i : i + chunk_words])
-        if chunk.strip():
-            chunks.append(chunk.strip())
+def _extract(data):
+    try:
+        with fitz.open(stream=data, filetype="pdf") as pdf:
+            if pdf.needs_pass:
+                raise ValueError("Unlock this PDF before uploading it.")
+            chunks = []
+            for page in pdf:
+                words = page.get_text().split()
+                for offset in range(0, len(words), 250):
+                    chunks.append({"page": page.number + 1,
+                                   "chunk_text": " ".join(words[offset:offset + 250])})
+                    if len(chunks) > 1000:
+                        raise ValueError("This PDF has too much text. Split it into smaller files.")
+    except (fitz.FileDataError, RuntimeError) as exc:
+        raise ValueError("Could not read this PDF. Try exporting it again.") from exc
+    if not chunks:
+        raise ValueError("No readable text found. Run OCR on scanned pages before uploading.")
     return chunks
 
 
-def _embed(texts: List[str]) -> List[List[float]]:
-    """Return L2-normalised float embeddings for a list of strings."""
-    embeddings = get_model().encode(texts, normalize_embeddings=True)
-    return embeddings.tolist()
-
-
-def _cosine_sim(a: List[float], b: List[float]) -> float:
-    """Cosine similarity between two already-normalised vectors."""
-    a_arr = np.array(a, dtype=np.float32)
-    b_arr = np.array(b, dtype=np.float32)
-    return float(np.dot(a_arr, b_arr))
-
-
-# ── public API ────────────────────────────────────────────────────────────────
-
-async def ingest_pdf(uid: str, filename: str, file_bytes: bytes) -> int:
-    """
-    Extract, chunk, embed and store a PDF for a given user.
-    Returns the number of chunks stored.
-    """
-    # Run CPU-bound work off the event-loop thread
-    text = await asyncio.to_thread(_extract_text_from_pdf, file_bytes)
-    chunks = await asyncio.to_thread(_chunk_text, text)
-
-    if not chunks:
-        return 0
-
-    embeddings = await asyncio.to_thread(_embed, chunks)
-
-    docs = [
-        {
-            "uid": uid,
-            "source_filename": filename,
-            "chunk_text": chunk,
-            "embedding": emb,
-        }
-        for chunk, emb in zip(chunks, embeddings)
-    ]
-
+async def ingest_pdf(uid, filename, file_bytes):
+    chunks = await asyncio.to_thread(_extract, file_bytes)
+    document_id = uuid.uuid4().hex
+    for chunk in chunks:
+        chunk.update(uid=uid, source_filename=filename, document_id=document_id)
+    if SEMANTIC:
+        vectors = await asyncio.to_thread(_embed, [c["chunk_text"] for c in chunks])
+        for chunk, vector in zip(chunks, vectors):
+            chunk["embedding"] = vector
     try:
-        await knowledge_collection.insert_many(docs)
-    except Exception as e:
-        print(f"[RAG] insert_many error: {e}")
+        await knowledge_collection.insert_many(chunks)
+    except Exception:
+        await knowledge_collection.delete_many({"uid": uid, "document_id": document_id})
         raise
-    return len(docs)
+    return len(chunks)
 
 
-async def search_knowledge_base(uid: str, query: str, top_k: int = 3) -> List[str]:
-    """
-    Embed *query*, retrieve all chunks for *uid*, rank by cosine similarity,
-    and return the top-k chunk texts.
+async def list_documents(uid):
+    # Old uploads have no document_id. Group their chunks by filename.
+    cursor = knowledge_collection.aggregate([
+        {"$match": {"uid": uid}},
+        {"$group": {"_id": {"id": "$document_id", "name": "$source_filename"},
+                    "first": {"$min": "$_id"}, "chunks": {"$sum": 1}}},
+        {"$sort": {"first": -1}},
+    ])
+    return [{"id": row["_id"].get("id") or str(row["first"]),
+             "name": row["_id"]["name"], "chunks": row["chunks"],
+             "uploaded": row["first"].generation_time} async for row in cursor]
 
-    Falls back to Python-side ranking (works with any MongoDB tier).
-    """
-    # Fetch all chunks for this user
+
+async def document_filter(uid, document_id):
+    if ObjectId.is_valid(document_id):
+        legacy = await knowledge_collection.find_one(
+            {"uid": uid, "_id": ObjectId(document_id), "document_id": {"$exists": False}})
+        if legacy:
+            return {"uid": uid, "source_filename": legacy["source_filename"],
+                    "document_id": {"$exists": False}}
+    return {"uid": uid, "document_id": document_id}
+
+
+_STOP = set("the and are you your for can could would should what when where how please this that with from into about have our their there any will thanks thank hello regards does tell more need want know like".split())
+
+
+def _terms(text):
+    return {word.removesuffix("s") if len(word) > 4 else word
+            for word in re.findall(r"\w{3,}", text.casefold()) if word not in _STOP}
+
+
+def _rank(docs, query, limit):
+    terms = _terms(query)
+    vocab = [_terms(d["chunk_text"]) for d in docs]
+    counts = Counter(term for words in vocab for term in words & terms)
+    vector = _embed([query])[0] if SEMANTIC and any(d.get("embedding") for d in docs) else None
+
+    def score(i):
+        shared = terms & vocab[i]
+        lexical = sum(1 + log(len(docs) / counts[t]) for t in shared) / sqrt(1 + len(vocab[i]))
+        if vector and docs[i].get("embedding"):
+            similarity = sum(x * y for x, y in zip(vector, docs[i]["embedding"]))
+            if similarity >= 0.35:
+                return lexical + similarity
+        return lexical
+
+    best = heapq.nlargest(limit, ((score(i), i) for i in range(len(docs))))
+    return [{"id": str(d["_id"]), "name": d["source_filename"],
+             "page": d.get("page"), "text": d["chunk_text"]}
+            for value, i in best if value > 0 for d in [docs[i]]]
+
+
+async def query_knowledge_base(uid, query, top_k=3):
+    fields = {"source_filename": 1, "chunk_text": 1, "page": 1}
+    if SEMANTIC:
+        fields["embedding"] = 1
+    docs = await knowledge_collection.find({"uid": uid}, fields).to_list(length=None)
+    return await asyncio.to_thread(_rank, docs, query, top_k) if docs else []
+
+
+async def read_sources(uid, ids):
     cursor = knowledge_collection.find(
-        {"uid": uid},
-        {"chunk_text": 1, "embedding": 1, "_id": 0}
-    )
-    docs = await cursor.to_list(length=2000)
-
-    if not docs:
-        return []
-
-    query_vec = (await asyncio.to_thread(_embed, [query]))[0]
-    # Rank by cosine similarity
-    scored = [
-        (doc["chunk_text"], _cosine_sim(query_vec, doc["embedding"]))
-        for doc in docs
-        if doc.get("embedding")
-    ]
-    scored.sort(key=lambda x: x[1], reverse=True)
-
-    return [text for text, _ in scored[:top_k]]
-
-
-# ── alias — keeps backward-compat if any code calls either name ──────────────
-query_knowledge_base = search_knowledge_base
+        {"uid": uid, "_id": {"$in": [ObjectId(i) for i in ids if ObjectId.is_valid(i)]}},
+        {"chunk_text": 1, "source_filename": 1, "page": 1})
+    return [{"name": d["source_filename"], "page": d.get("page"), "text": d["chunk_text"]}
+            async for d in cursor]

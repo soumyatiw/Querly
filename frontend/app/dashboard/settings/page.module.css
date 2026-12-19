@@ -372,3 +372,20 @@
   .navLabel { display: none; }
   .toast    { width: calc(100% - 32px); text-align: center; }
 }
+
+.libraryLabel { display: block; margin-top: 20px; font-size: 14px; font-weight: 600; }
+.fileItemName small { display: block; margin-top: 4px; font-weight: 400; color: #626875; }
+.view, .remove { color: #a32b30; background: transparent; border: none; padding: 6px; cursor: pointer; }
+.searchRow { display: flex; gap: 10px; margin-top: 10px; }
+.searchRow input { flex: 1; min-width: 0; border: 1px solid #ddd; border-radius: 10px; padding: 10px; }
+.matches { margin-top: 10px; font-size: 13px; color: #374151; }
+
+.view { color: #65420c; font-weight: 600; }
+.preview { margin-top: 12px; max-height: 280px; overflow: auto; padding: 16px; background: #fffaee; border-radius: 10px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.preview p { margin-top: 8px; }
+.card { scroll-margin-top: 80px; }
+@media (max-width: 500px) {
+  .fileItem { flex-wrap: wrap; }
+  .fileItemName { flex-basis: 80%; }
+  .searchRow { flex-wrap: wrap; }
+}

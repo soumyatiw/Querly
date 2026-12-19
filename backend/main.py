@@ -21,7 +21,8 @@ import asyncio
 from pydantic import BaseModel
 from gmail_handler import authenticate_gmail, read_unread_emails_with_creds, send_gmail_draft, delete_gmail_draft, update_gmail_draft
 from db import init_db, save_user_tokens, get_user_tokens, save_oauth_state, get_oauth_state, create_job, get_job_status, get_user_drafts, get_draft, update_draft_status, update_draft_body, get_user_settings, save_user_settings, get_category_summary, get_processed_email_ids
-from rag import ingest_pdf
+from rag import ingest_pdf, list_documents, document_filter, query_knowledge_base, read_sources
+from db import knowledge_collection
 
 
 load_dotenv()
@@ -190,25 +191,70 @@ def verify_firebase_token_from_auth_header(authorization_header: str):
     except Exception as e:
         raise HTTPException(status_code=401, detail=f"Invalid ID token: {e}")
 
+async def knowledge_uid(request):
+    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, request.headers.get("Authorization"))
+    return decoded["uid"]
+
+
+@app.get("/knowledge-base/documents")
+async def documents(request: Request):
+    return {"documents": await list_documents(await knowledge_uid(request))}
+
+
+@app.get("/knowledge-base/documents/{document_id}")
+async def document_text(document_id: str, request: Request):
+    query = await document_filter(await knowledge_uid(request), document_id)
+    cursor = knowledge_collection.find(query, {"chunk_text": 1, "page": 1, "_id": 0}).sort("_id", 1)
+    passages = await cursor.to_list(length=None)
+    if not passages:
+        raise HTTPException(404, "Document not found.")
+    return {"passages": passages}
+
+
+@app.delete("/knowledge-base/documents/{document_id}")
+async def delete_document(document_id: str, request: Request):
+    query = await document_filter(await knowledge_uid(request), document_id)
+    result = await knowledge_collection.delete_many(query)
+    if not result.deleted_count:
+        raise HTTPException(404, "Document not found.")
+    return {"deleted": result.deleted_count}
+
+
+class SearchBody(BaseModel):
+    query: str
+
+
+@app.post("/knowledge-base/search")
+async def preview_matches(body: SearchBody, request: Request):
+    uid = await knowledge_uid(request)
+    return {"sources": await query_knowledge_base(uid, body.query[:1000])}
+
+
+@app.get("/drafts/{draft_id}/sources")
+async def draft_sources(draft_id: str, request: Request):
+    uid = await knowledge_uid(request)
+    draft = await get_draft(draft_id)
+    if not draft or draft["uid"] != uid:
+        raise HTTPException(404, "Draft not found.")
+    return {"sources": await read_sources(uid, draft.get("source_ids") or [])}
+
+
 @app.post("/knowledge-base/upload")
 async def upload_knowledge_base(request: Request, file: UploadFile = File(...)):
-    """
-    POST /knowledge-base/upload
-    Accepts a PDF, extracts text, chunks it, embeds it, and stores it in MongoDB.
-    Requires Authorization: Bearer <firebase idToken>
-    """
-    auth_header = request.headers.get("Authorization")
-    decoded = await asyncio.to_thread(verify_firebase_token_from_auth_header, auth_header)
-    uid = decoded["uid"]
-
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-
-    file_bytes = await file.read()
+    uid = await knowledge_uid(request)
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(400, "Only PDF files are supported.")
+    limit = 10 * 1024 * 1024
+    file_bytes = await file.read(limit + 1)
+    if len(file_bytes) > limit:
+        raise HTTPException(413, "Choose a PDF smaller than 10 MB.")
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    num_chunks = await ingest_pdf(uid, file.filename, file_bytes)
+    try:
+        num_chunks = await ingest_pdf(uid, file.filename, file_bytes)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
     return {
         "ok": True,

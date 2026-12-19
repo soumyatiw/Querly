@@ -342,7 +342,8 @@ export default function DashboardPage() {
         method: "POST", headers: { Authorization: `Bearer ${token}` }, body: form,
       });
       const data = await res.json();
-      setUploadMsg(data.message ?? "Uploaded!");
+      if (!res.ok || !data.chunks_stored) throw new Error(data.detail || "No text was indexed.");
+      setUploadMsg(data.message);
     } catch (err) { setUploadMsg(`Upload failed: ${err.message}`); }
     setUploading(false);
     e.target.value = "";
@@ -382,6 +383,7 @@ export default function DashboardPage() {
             <MdOutlineSettings size={15} />
             Settings
           </Link>
+          <Link href="/dashboard/settings#documents" className={styles.btnOutline}>Documents</Link>
           <button className={styles.btnOutline}
             onClick={() => fileInputRef.current?.click()} disabled={uploading}>
             <MdOutlineUploadFile size={15} />
@@ -540,6 +542,7 @@ export default function DashboardPage() {
       {selectedDraft && (
         <DraftModal
           draft={selectedDraft}
+          apiFetch={apiFetch}
           onClose={() => { setSelectedDraft(null); fetchDrafts(timeDays); }}
           onApprove={handleApprove}
           onReject={handleReject}

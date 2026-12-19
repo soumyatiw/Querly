@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { auth } from "../../../firebase";
 import { getIdToken, onAuthStateChanged, signOut } from "firebase/auth";
+import DocumentSources from "../../../components/DocumentSources";
 import styles from "./page.module.css";
 
 import {
@@ -67,8 +68,67 @@ function DropZone({ onUploadDone }) {
   const [files,     setFiles]     = useState([]);
   const [error,     setError]     = useState("");
   const inputRef = useRef(null);
+  const [query, setQuery] = useState("");
+  const [preview, setPreview] = useState(null);
+  const [matches, setMatches] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  const loadFiles = useCallback(async () => {
+    const res = await apiFetch("/knowledge-base/documents");
+    if (!res.ok) throw new Error("Could not load your documents. Refresh to retry.");
+    setFiles((await res.json()).documents);
+    setLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (window.location.hash === "#documents") document.getElementById("documents")?.scrollIntoView();
+    loadFiles().catch(e => setError(e.message));
+  }, [loadFiles]);
+
+  async function view(file) {
+    if (preview?.id === file.id) return setPreview(null);
+    setBusy(true);
+    setError("");
+    try {
+      const res = await apiFetch(`/knowledge-base/documents/${file.id}`);
+      if (!res.ok) throw new Error("Could not load document text.");
+      setPreview({ ...file, passages: (await res.json()).passages });
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+
+  async function remove(file) {
+    if (!window.confirm(`Delete “${file.name}” from future replies? Existing draft text will stay unchanged.`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await apiFetch(`/knowledge-base/documents/${file.id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Could not delete document. Please retry.");
+      setPreview(null);
+      setFiles(prev => prev.filter(f => f.id !== file.id));
+      setMatches(null);
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+
+  async function search() {
+    if (!query.trim() || busy || uploading) return;
+    setBusy(true);
+    setError("");
+    setMatches(null);
+    try {
+      const res = await apiFetch("/knowledge-base/search", {
+        method: "POST", body: JSON.stringify({ query }),
+      });
+      if (!res.ok) throw new Error("Could not search your documents.");
+      setMatches((await res.json()).sources);
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
 
   const doUpload = async (file) => {
+    if (busy || uploading || !file) return;
     if (!file?.name?.toLowerCase().endsWith(".pdf")) {
       setError("Only PDF files are accepted.");
       return;
@@ -84,13 +144,15 @@ function DropZone({ onUploadDone }) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail ?? "Upload failed");
-      setFiles((prev) => [...prev, { name: file.name, chunks: data.chunks_stored }]);
+      setMatches(null);
+      await loadFiles();
       onUploadDone?.(`"${file.name}" uploaded — ${data.chunks_stored} chunks indexed.`);
     } catch (e) { setError(e.message); }
     setUploading(false);
   };
 
   return (
+    <>
     <div
       className={`${styles.dropZone} ${dragging ? styles.dropZoneDragging : ""} ${uploading ? styles.dropZoneUploading : ""}`}
       onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
@@ -114,24 +176,49 @@ function DropZone({ onUploadDone }) {
           <span className={styles.dropZoneText}>
             {dragging ? "Drop your PDF here" : "Drag & drop a PDF, or click to browse"}
           </span>
-          <span className={styles.dropZoneSub}>Company FAQs, pricing sheets, product docs</span>
+          <span className={styles.dropZoneSub}>Text PDFs up to 10 MB · Changes apply immediately</span>
         </div>
       )}
 
-      {error && <p className={styles.dropZoneError} onClick={(e) => e.stopPropagation()}>{error}</p>}
-
-      {files.length > 0 && (
-        <ul className={styles.fileList} onClick={(e) => e.stopPropagation()}>
-          {files.map((f, i) => (
-            <li key={i} className={styles.fileItem}>
-              <MdOutlineAttachFile size={14} className={styles.fileItemIcon} />
-              <span className={styles.fileItemName}>{f.name}</span>
-              <span className={styles.fileItemChunks}>{f.chunks} chunks</span>
+    </div>
+    {error && <p role="alert" className={styles.dropZoneError}>{error}</p>}
+    {loaded && <p className={styles.libraryLabel}>Uploaded documents ({files.length})</p>}
+    {files.length > 0 && (
+      <>
+        <ul className={styles.fileList}>
+          {files.map(f => (
+            <li key={f.id} className={styles.fileItem}>
+              <MdOutlineAttachFile size={16} className={styles.fileItemIcon} />
+              <span className={styles.fileItemName} title={f.name}>{f.name}
+                <small>{new Date(f.uploaded).toLocaleString()} · {f.chunks} passages</small>
+              </span>
+              <button type="button" className={styles.view} disabled={busy || uploading}
+                onClick={() => view(f)}>{preview?.id === f.id ? "Close" : "View text"}</button>
+              <button type="button" className={styles.remove} disabled={busy || uploading}
+                aria-label={`Delete ${f.name}`} onClick={() => remove(f)}>Delete</button>
             </li>
           ))}
         </ul>
-      )}
-    </div>
+        {preview && <div className={styles.preview}>
+          <strong>{preview.name} · Indexed text</strong>
+          {preview.passages.map((passage, i) => <p key={i}>
+            {passage.page && <b>p. {passage.page} </b>}{passage.chunk_text}
+          </p>)}
+        </div>}
+        <label className={styles.libraryLabel} htmlFor="match-query">Test document matches</label>
+        <div className={styles.searchRow}>
+          <input id="match-query" value={query} maxLength={1000} placeholder="What is our refund policy?"
+            disabled={busy} onChange={e => { setQuery(e.target.value); setMatches(null); }}
+            onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); search(); } }} />
+          <button type="button" className={styles.btnSave} disabled={!query.trim() || busy || uploading}
+            onClick={search}>Search</button>
+        </div>
+        <div className={styles.matches} aria-live="polite">
+          {matches && (matches.length ? <DocumentSources sources={matches} /> : "No matching passages.")}
+        </div>
+      </>
+    )}
+    </>
   );
 }
 
@@ -274,7 +361,7 @@ export default function SettingsPage() {
           </div>
 
           {/* Knowledge Base */}
-          <div className={styles.card}>
+          <div id="documents" className={styles.card}>
             <div className={styles.cardHeader}>
               <h2 className={styles.cardTitle}>Knowledge Base</h2>
               <p className={styles.cardDesc}>Upload PDFs so Querly can reference them when drafting replies.</p>

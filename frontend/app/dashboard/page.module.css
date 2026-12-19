@@ -496,3 +496,9 @@
   .processControls { align-items: flex-start; }
   .timeSegment { flex-wrap: wrap; }
 }
+
+@media (max-width: 800px) {
+  .navbar { height: auto; padding: 12px 16px; flex-wrap: wrap; gap: 10px; }
+  .navRight { flex-wrap: wrap; gap: 6px; }
+  .navRight button, .navRight a { padding: 7px 9px; font-size: 12px; }
+}

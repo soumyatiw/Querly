@@ -481,3 +481,8 @@
   .footerRight { flex-wrap: wrap; }
   .toast { width: calc(100% - 32px); text-align: center; justify-content: center; }
 }
+
+.sources {
+  max-height: 160px; overflow-y: auto; flex-shrink: 0; padding: 12px 20px;
+  font-size: 13px; line-height: 1.5; color: #594724; background: #fffaee;
+}

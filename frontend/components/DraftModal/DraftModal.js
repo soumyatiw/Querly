@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import DocumentSources from "../DocumentSources";
 import styles from "./DraftModal.module.css";
 
 import {
@@ -75,7 +76,19 @@ function Toast({ message, type, onDone }) {
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
-export default function DraftModal({ draft, onClose, onApprove, onReject, onEdit }) {
+export default function DraftModal({ apiFetch, draft, onClose, onApprove, onReject, onEdit }) {
+  const [sources, setSources] = useState(null);
+  const [sourceError, setSourceError] = useState(false);
+  useEffect(() => {
+    if (!draft.source_ids?.length) return;
+    let active = true;
+    apiFetch(`/drafts/${encodeURIComponent(draft.draft_id)}/sources`)
+      .then(res => res.ok ? res.json() : Promise.reject())
+      .then(data => { if (active) setSources(data.sources); })
+      .catch(() => { if (active) setSourceError(true); });
+    return () => { active = false; };
+  }, [apiFetch, draft]);
+
   const [editBody, setEditBody] = useState(draft.ai_reply_body ?? "");
   const [acting,   setActing]   = useState(false);
   const [toast,    setToast]    = useState(null);
@@ -214,6 +227,19 @@ export default function DraftModal({ draft, onClose, onApprove, onReject, onEdit
                   {isDirty ? "Edited — auto-saved on send" : "Editable"}
                 </span>
               )}
+            </div>
+            <div className={styles.sources}>
+              {!Object.hasOwn(draft, "source_ids") ? "Document history unavailable for this older draft."
+                : draft.source_ids === null ? "Document lookup failed for this draft."
+                : !draft.source_ids.length ? "No document passages matched this email."
+                : sourceError ? "Could not load document sources."
+                : !sources ? "Loading sources…" : (
+                  <>
+                    <strong>Passages provided to the AI</strong>
+                    <DocumentSources sources={sources} />
+                    {sources.length < draft.source_ids.length && <p>Some sources have since been deleted.</p>}
+                  </>
+                )}
             </div>
             {draft.ai_reply_body ? (
               <textarea

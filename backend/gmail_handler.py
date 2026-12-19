@@ -402,7 +402,7 @@ def read_unread_emails_with_creds(
             ai_reply = generate_reply(
                 email_body=body, tone=tone,
                 business_context=business_ctx, persona_notes=persona_notes,
-                relevant_context=relevant_context
+                relevant_context=[source["text"] for source in relevant_context or []]
             ).strip()
         except Exception as gen_err:
             print(f"❌ AI generation failed for email {msg_id}: {gen_err}")
@@ -420,6 +420,7 @@ def read_unread_emails_with_creds(
         # Save to MongoDB
         _run(save_draft(
             draft_id=gmail_draft_id, uid=uid, original_email_id=msg_id,
+            source_ids=[s["id"] for s in relevant_context] if relevant_context is not None else None,
             original_subject=subject, original_sender=sender,
             original_body_snippet=body, ai_reply_body=ai_reply,
             tone_used=tone, categorization=categorization, email_date=email_date,

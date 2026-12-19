@@ -162,6 +162,7 @@ async def save_draft(
     tone_used: str,
     categorization: dict = None,
     email_date: str = None,
+    source_ids: list[str] | None = None,
 ):
     snippet = original_body_snippet[:300] + "\u2026" if len(original_body_snippet) > 300 else original_body_snippet
     doc = {
@@ -181,6 +182,8 @@ async def save_draft(
         "created_at":            datetime.utcnow(),
         "email_date":            email_date,       # raw Date header from Gmail
     }
+    if draft_id:
+        doc["source_ids"] = source_ids
     if categorization:
         doc["categorization"] = categorization
     await drafts_collection.insert_one(doc)
